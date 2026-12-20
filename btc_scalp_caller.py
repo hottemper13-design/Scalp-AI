@@ -1216,8 +1216,10 @@ def _gh_token():
 
 
 def _gh_get(path: str) -> bytes:
+    import urllib.parse
     import urllib.request
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}?ref={GITHUB_BRANCH}"
+    url = (f"https://api.github.com/repos/{GITHUB_REPO}/contents/"
+           f"{urllib.parse.quote(path)}?ref={GITHUB_BRANCH}")
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw",
                                                "User-Agent": f"ScalpAI/{VERSION}"})
     tok = _gh_token()
