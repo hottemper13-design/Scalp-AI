@@ -40,7 +40,7 @@ import time
 import traceback
 from bisect import bisect_left, bisect_right
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 VERSION = "1.0.0"
 
@@ -1390,7 +1390,7 @@ class App:
             try:
                 await self.pm.poll_book(mk)
                 mk.poll_interval = max(BOOK_POLL_SEC, mk.poll_interval * 0.9)
-            except RuntimeError as e:  # 429
+            except RuntimeError:  # 429
                 mk.poll_interval = min(2.0, mk.poll_interval * 2)
             except Exception as e:
                 log_error(f"book {mk.slug}", e)
@@ -1426,7 +1426,6 @@ class App:
             await asyncio.sleep(UPDATE_CHECK_SEC)
 
     def status_lines(self, t):
-        live = self.spot.live_feeds(t)
         feeds = " ".join(
             (C.G if f.live(t) else C.R) + {"coinbase": "CB", "kraken": "KR", "bitstamp": "BS",
                                            "binanceus": "BN"}[f.name] + C.RST
