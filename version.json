@@ -1,0 +1,11 @@
+{
+  "version": "1.0.0",
+  "files": [
+    "btc_scalp_caller.py",
+    "requirements.txt",
+    "README.md",
+    "Start Scalp AI.bat",
+    "Update Scalp AI.bat",
+    "Scalp AI Stats.bat"
+  ]
+}

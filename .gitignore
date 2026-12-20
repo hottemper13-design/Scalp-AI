@@ -1,0 +1,6 @@
+scalp_log*.csv
+scalp_errors.log
+github_token.txt
+backup/
+__pycache__/
+*.new
