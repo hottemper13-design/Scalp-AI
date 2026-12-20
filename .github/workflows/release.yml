@@ -1,0 +1,128 @@
+# Builds ScalpAI.exe on a Windows runner and publishes it as a GitHub Release.
+#
+# To release a new version: change APP_VERSION in scalp_app.py and push to main.
+# If no release exists yet for that version, this builds the exe and publishes
+# release vX.Y.Z (the tag is created automatically). Installed apps find it on
+# their next update check and update themselves.
+# Pushing a tag vX.Y.Z also works. "Run workflow" (manual) makes a test build only.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out version
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $src = Get-Content scalp_app.py -Raw
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+            $new = $src -replace '(?m)^APP_VERSION = "[^"]*"', "APP_VERSION = `"$v`""
+            Set-Content scalp_app.py $new -NoNewline -Encoding utf8
+          } else {
+            $m = [regex]::Match($src, '(?m)^APP_VERSION = "([^"]+)"')
+            if (-not $m.Success) { throw "APP_VERSION not found in scalp_app.py" }
+            $v = $m.Groups[1].Value
+          }
+          $publish = "false"
+          if ("${{ github.event_name }}" -eq "push") {
+            gh release view "v$v" --repo "${{ github.repository }}" *> $null
+            if ($LASTEXITCODE -ne 0) { $publish = "true" } else { Write-Host "Release v$v already exists - nothing to publish." }
+            $global:LASTEXITCODE = 0
+          }
+          $build = if ($publish -eq "true" -or "${{ github.event_name }}" -eq "workflow_dispatch") { "true" } else { "false" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "publish=$publish" >> $env:GITHUB_OUTPUT
+          "build=$build" >> $env:GITHUB_OUTPUT
+          Write-Host "version=$v publish=$publish build=$build"
+
+      - uses: actions/setup-python@v5
+        if: steps.ver.outputs.build == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        if: steps.ver.outputs.build == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller pyflakes
+
+      - name: Smoke test
+        if: steps.ver.outputs.build == 'true'
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pyflakes btc_scalp_caller.py scalp_app.py updater.py
+          python scalp_app.py --self-test
+          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:TEMP "scalpai_selftest.txt"); throw "self-test failed" }
+
+      - name: Build exe
+        if: steps.ver.outputs.build == 'true'
+        shell: cmd
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name ScalpAI --icon app.ico
+          --add-data app.ico:. --collect-submodules websockets --collect-submodules polymarket_us --collect-submodules aiohttp
+          --collect-all nacl --hidden-import _cffi_backend --hidden-import btc_scalp_caller --hidden-import updater
+          --exclude-module tkinter --exclude-module matplotlib --exclude-module PyQt5 --exclude-module PyQt6
+          scalp_app.py
+
+      - name: Self-test the packaged exe
+        if: steps.ver.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
+          $report = Join-Path $env:TEMP "scalpai_selftest.txt"
+          Remove-Item $report -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist\ScalpAI.exe" -ArgumentList "--self-test" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "Packaged exe self-test timed out" }
+          if (Test-Path $report) { Get-Content $report } else { Write-Host "(no self-test report written)" }
+          if ($p.ExitCode -ne 0) { throw "Packaged exe failed its self-test (exit code $($p.ExitCode))" }
+          Write-Host "Packaged exe self-test passed"
+
+      - name: Checksum
+        if: steps.ver.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist/ScalpAI.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  ScalpAI.exe" | Out-File dist/ScalpAI.exe.sha256 -Encoding ascii -NoNewline
+          Get-Content dist/ScalpAI.exe.sha256
+
+      - name: Publish release
+        if: steps.ver.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Scalp AI v${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/ScalpAI.exe
+            dist/ScalpAI.exe.sha256
+
+      - name: Upload test build
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScalpAI
+          path: dist/

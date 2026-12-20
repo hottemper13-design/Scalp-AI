@@ -1,6 +1,11 @@
 scalp_log*.csv
 scalp_errors.log
-github_token.txt
+app_errors.log
+settings.json
+settings.json.tmp
 backup/
 __pycache__/
+build/
+dist/
+*.spec
 *.new

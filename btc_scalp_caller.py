@@ -10,13 +10,15 @@ holding the entry cap, take-profit, stops and a max hold timer. Every call is
 logged to scalp_log.csv with what happened 10/20/30/45 seconds later and at
 settlement.
 
-Usage
-  python btc_scalp_caller.py            run the live caller
-  python btc_scalp_caller.py --stats    report win rate / MFE / MAE / best hold
-  python btc_scalp_caller.py --update   install the newest version from GitHub
+This file is the ENGINE. The desktop app (scalp_app.py -> ScalpAI.exe) runs
+it in the background. It also runs on its own in a terminal:
+  python btc_scalp_caller.py            live caller in the terminal (Q = quit)
+  python btc_scalp_caller.py --stats    win rate / MFE / MAE / best hold
   python btc_scalp_caller.py --snapshots 5   also log a market snapshot every 5 s
 
-Keys while running:  U = install update (when one is available)   Q = quit
+Live order book: set Windows environment variables PM_US_KEY and PM_US_SECRET
+(from polymarket.us/developer). Without them the book is polled over REST,
+which is slower and shares Polymarket's rate limit with your other bots.
 
 Settlement facts used by the model (Polymarket US crypto schema): Up = long
 side, pays $1 if close >= open ("price to beat"); open and close are each the
@@ -33,7 +35,6 @@ import math
 import os
 import random
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -42,7 +43,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from datetime import datetime, timezone
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 # =============================================================================
 # CONFIGURATION
@@ -70,7 +71,8 @@ MIN_FAIR_MOVE = 0.04            # fair value must have moved >= 4c in the window
 STALE_REPRICE_RATIO = 0.35      # book repriced <= 35% of the fair move = stale
 
 # --- Filters ---------------------------------------------------------------
-TAU_WINDOWS = {5: (35, 210), 15: (45, 600)}  # seconds-left band per horizon
+TAU5_MAX, TAU5_MIN = 210, 35   # 5m: only call between 3:30 and 0:35 left
+TAU15_MAX, TAU15_MIN = 600, 45 # 15m: only call between 10:00 and 0:45 left
 CHOP_LOOKBACK_SEC = 90
 CHOP_MAX_CROSSES = 2            # block if strike crossed more than this
 PIN_ATR_MULT = 0.15             # pinned = within 0.15 * 1m ATR of strike...
@@ -84,7 +86,8 @@ MIN_LIVE_FEEDS = 2
 MAX_FEED_DIVERGENCE = 25.0      # $ between highest and lowest live feed
 MAX_BOOK_AGE_SEC = 1.5
 FEED_STALE_SEC = 10.0           # a feed with no message for this long is dead
-BOOK_POLL_SEC = 0.25            # Polymarket US book refresh interval
+REST_POLL_FAST_SEC = 1.0        # no-API-key book polling inside a scalp window
+REST_POLL_SLOW_SEC = 6.0        # ...and outside it (Polymarket rate-limits hard)
 
 # --- Exit plan -------------------------------------------------------------
 MAX_SLIPPAGE = 0.02
@@ -100,16 +103,31 @@ FAIR_CLAMP = (0.02, 0.98)
 EXCHANGE_WEIGHTS = {"coinbase": 1.0, "kraken": 1.0, "bitstamp": 1.0, "binanceus": 0.5}
 BASIS_EWMA = 0.3                # learning rate for composite->BRTI basis
 MAX_ABS_BASIS = 40.0
-FEE_PER_CONTRACT = 0.0          # set if you want P&L stats net of fees
+TAKER_FEE_COEF = 0.11           # Polymarket US taker fee = coef * p * (1 - p)
+FEE_PER_CONTRACT = 0.0          # extra per-contract cost for P&L stats
 
 # --- Files / endpoints -----------------------------------------------------
-HERE = os.path.dirname(os.path.abspath(__file__))
-LOG_PATH = os.path.join(HERE, "scalp_log.csv")
-ERROR_LOG = os.path.join(HERE, "scalp_errors.log")
+def _data_dir() -> str:
+    """Logs + settings live next to ScalpAI.exe (or next to this script)."""
+    d = os.environ.get("SCALP_AI_DATA_DIR")
+    if not d:
+        if getattr(sys, "frozen", False):
+            d = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            d = os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+DATA_DIR = _data_dir()
+LOG_PATH = os.path.join(DATA_DIR, "scalp_log.csv")
+ERROR_LOG = os.path.join(DATA_DIR, "scalp_errors.log")
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 PM_GATEWAY = "https://gateway.polymarket.us"
-GITHUB_REPO = "hottemper13-design/scalp-ai"
-GITHUB_BRANCH = "main"
-UPDATE_CHECK_SEC = 900
+PM_WS_URL = "wss://api.polymarket.us"
+PM_WS_PATH = "/v1/ws/markets"
+KEY_ENV_NAMES = ("PM_US_KEY", "POLYMARKET_KEY_ID", "POLYMARKET_US_KEY_ID", "PM_US_KEY_ID")
+SECRET_ENV_NAMES = ("PM_US_SECRET", "POLYMARKET_SECRET_KEY", "POLYMARKET_US_SECRET_KEY", "PM_US_SECRET_KEY")
 SERIES_KEYS = {5: "btc-updown-5m", 15: "btc-updown-15m"}
 
 FEED_URLS = {
@@ -121,6 +139,81 @@ FEED_URLS = {
 }
 
 IS_WIN = os.name == "nt"
+
+# Settings the app can change (settings.json next to the exe overrides these).
+SETTING_KEYS = [
+    "MIN_EDGE", "MAX_SPREAD", "ASK_MIN", "ASK_MAX", "MIN_BOOK_DEPTH", "COOLDOWN_SEC",
+    "BURST_Z", "MIN_BURST_USD", "MIN_FAIR_MOVE", "STALE_REPRICE_RATIO",
+    "TAU5_MAX", "TAU5_MIN", "TAU15_MAX", "TAU15_MIN", "CHOP_MAX_CROSSES", "PIN_ATR_MULT",
+    "TAKER_RATIO_MIN", "MIN_FLOW_BTC", "MIN_LIVE_FEEDS", "MAX_FEED_DIVERGENCE", "MAX_BOOK_AGE_SEC",
+    "MAX_SLIPPAGE", "TP_MIN", "TP_MAX", "TP_GAP_FRACTION", "STOP_MIN", "STOP_MAX",
+    "HOLD_MIN_SEC", "HOLD_MAX_SEC", "VOL_INFLATE", "TAKER_FEE_COEF", "FEE_PER_CONTRACT",
+    "REST_POLL_FAST_SEC", "REST_POLL_SLOW_SEC",
+]
+
+# Shared with the desktop app
+EVENTS: deque = deque(maxlen=1000)   # "[HH:MM:SS] text" activity lines
+LISTENERS: list = []                 # callables(kind, title, body) for alerts
+SNAPSHOT: dict = {}                  # latest state for the window
+CALLS: dict = {}                     # signal_id -> merged SIGNAL/OUTCOME/SETTLE row
+
+
+def event(msg: str) -> None:
+    EVENTS.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+
+def notify(kind: str, title: str, body: str) -> None:
+    for fn in list(LISTENERS):
+        try:
+            fn(kind, title, body)
+        except Exception:
+            pass
+
+
+def load_settings() -> None:
+    """Apply settings.json over the defaults; add any missing keys to the file."""
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    g = globals()
+    changed = False
+    for k in SETTING_KEYS:
+        if k in d:
+            try:
+                g[k] = type(g[k])(d[k])
+            except (TypeError, ValueError):
+                pass
+        else:
+            d[k] = g[k]
+            changed = True
+    if changed:
+        try:
+            tmp = SETTINGS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, indent=2)
+            os.replace(tmp, SETTINGS_PATH)
+        except OSError:
+            pass
+
+
+def tau_window(h: int) -> tuple[float, float]:
+    return (TAU5_MIN, TAU5_MAX) if h == 5 else (TAU15_MIN, TAU15_MAX)
+
+
+def taker_fee(p: float) -> float:
+    p = min(max(p, 0.0), 1.0)
+    return TAKER_FEE_COEF * p * (1.0 - p)
+
+
+def _env(*names):
+    for n in names:
+        v = os.environ.get(n)
+        if v and v.strip():
+            return v.strip()
+    return None
 
 try:
     import aiohttp
@@ -297,6 +390,9 @@ class BinanceUSFeed(Feed):
             self.trades.append((t, a[1], a[2]))
 
 
+FEED_NAMES = {"coinbase": "Coinbase", "kraken": "Kraken", "bitstamp": "Bitstamp", "binanceus": "Binance.US"}
+
+
 async def run_feed(feed: Feed, stop: asyncio.Event):
     url = FEED_URLS[feed.name]
     backoff = 1.0
@@ -307,6 +403,8 @@ async def run_feed(feed: Feed, stop: asyncio.Event):
                                           max_size=2 ** 22) as ws:
                 await subscribe_feed(feed, ws)
                 feed.connected = True
+                if backoff > 1.0 or feed.reconnects == 0:
+                    event(f"{FEED_NAMES[feed.name]} feed connected")
                 backoff = 1.0
                 while not stop.is_set():
                     raw = await asyncio.wait_for(ws.recv(), timeout=30)
@@ -321,6 +419,8 @@ async def run_feed(feed: Feed, stop: asyncio.Event):
             raise
         except Exception as e:  # network errors, timeouts, bad frames
             log_error(f"feed {feed.name}", e)
+        if feed.connected:
+            event(f"{FEED_NAMES[feed.name]} feed dropped - reconnecting")
         feed.connected = False
         if isinstance(feed, BinanceUSFeed):
             for s in feed.sub.values():
@@ -561,8 +661,10 @@ class Market:
         self.fair_hist = Series(120)
         self.last_signal_ts = 0.0
         self.status = "waiting"
+        self.gates = ["wait"] * 6        # Data, Timing, Momentum, Tape, Book, Edge
         self.settle_price = None
-        self.poll_interval = BOOK_POLL_SEC
+        self.book_live = False           # True while fed by the live stream
+        self.next_poll = 0.0
 
     def tau(self, t):
         return self.end - t
@@ -619,49 +721,81 @@ def market_info(m: dict):
 
 
 class Polymarket:
+    """Polymarket US: market discovery + order book.
+
+    With PM_US_KEY / PM_US_SECRET set, books come from the live WebSocket
+    stream (pushed instantly, no rate limit). Without them the book is polled
+    over REST. One HTTP 429 pauses ALL REST calls (30 s, doubling to 5 min),
+    because Polymarket limits per IP and your other bots share that limit.
+    """
+
     def __init__(self, session):
         self.s = session
         self.current: dict[int, Market] = {}
         self.all: dict[str, Market] = {}
-        self.last_discovery_ok = 0.0
         self.discovery_note = ""
+        self.key = _env(*KEY_ENV_NAMES)
+        self.secret = _env(*SECRET_ENV_NAMES)
+        self.authed = bool(self.key and self.secret)
+        self.cool_until = 0.0
+        self.cool_len = 0.0
+        self.ws_connected = False
+        self.ws_slugs: set[str] = set()
+        self.ws_note = "" if self.authed else "no API key"
+        self._noted_missing: set = set()
+
+    # ---- rate limit ------------------------------------------------------
+    def cooling(self) -> float:
+        return max(0.0, self.cool_until - now())
+
+    def _hit_429(self):
+        self.cool_len = min(max(self.cool_len * 2, 30.0), 300.0)
+        self.cool_until = now() + self.cool_len
+        event(f"Polymarket rate limit hit - pausing Polymarket requests for {self.cool_len:.0f}s")
 
     async def get(self, path, params=None):
+        if self.cooling():
+            raise RuntimeError("cooling")
         async with self.s.get(PM_GATEWAY + path, params=params) as r:
             if r.status == 429:
+                self._hit_429()
                 raise RuntimeError("429")
             if r.status == 404:
                 return None
             r.raise_for_status()
+            if self.cool_len and not self.cooling():
+                self.cool_len = max(0.0, self.cool_len / 2 - 15)
             return await r.json(content_type=None)
 
+    # ---- discovery -------------------------------------------------------
     async def discover(self):
         t = now()
         found: dict[int, Market] = {}
         candidates = []
+        iso = lambda x: datetime.fromtimestamp(x, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            iso = lambda x: datetime.fromtimestamp(x, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            params = {"active": "true", "closed": "false", "limit": "200",
-                      "endDateMin": iso(t - 60), "endDateMax": iso(t + 20 * 60)}
-            try:
-                data = await self.get("/v1/markets", params)
-            except Exception:
-                data = await self.get("/v1/markets", {"active": "true", "closed": "false", "limit": "500"})
+            data = await self.get("/v1/markets", {"active": "true", "closed": "false", "limit": "200",
+                                                  "endDateMin": iso(t - 60), "endDateMax": iso(t + 20 * 60)})
             candidates = (data or {}).get("markets") or []
+        except RuntimeError:
+            pass
         except Exception as e:
             log_error("discover list", e)
         for m in candidates:
             info = market_info(m)
             if info:
                 self._consider(found, m.get("slug"), info, t)
-        # Fallback: guess this window's slug from the time (format is not a
-        # public contract, so this only runs if the list call found nothing).
+        # Fallback: this window's slug from the clock (format seen live:
+        # cpc-btc-updown-15m-2026-12-20-2115z). Not a public contract.
         for h in (5, 15):
-            if h in found:
+            if h in found or self.cooling():
+                continue
+            if h in self.current and self.current[h].start <= t < self.current[h].end:
+                found[h] = self.current[h]
                 continue
             ws = (int(t) // (h * 60)) * h * 60
             stamp = datetime.fromtimestamp(ws, timezone.utc).strftime("%Y-%m-%d-%H%M").lower()
-            for slug in (f"btc-updown-{h}m-{stamp}z", f"cpc-btc-updown-{h}m-{stamp}z"):
+            for slug in (f"cpc-btc-updown-{h}m-{stamp}z", f"btc-updown-{h}m-{stamp}z"):
                 try:
                     data = await self.get(f"/v1/market/slug/{slug}")
                 except Exception:
@@ -672,13 +806,18 @@ class Polymarket:
                     self._consider(found, m.get("slug") or slug, info, t)
                     break
         for h, mk in found.items():
+            if self.current.get(h) is not mk:
+                event(f"Market {h}m: {mk.slug}"
+                      + (f"  price to beat {mk.ptb:,.2f}" if mk.ptb else "  (price to beat not stamped yet)"))
             self.current[h] = mk
         for h in list(self.current):
             if self.current[h].end <= t:
                 del self.current[h]
-        self.discovery_note = "" if found else "no live BTC up/down market found (between rounds?)"
-        if found:
-            self.last_discovery_ok = t
+        missing = {5, 15} - set(self.current)
+        for h in missing - self._noted_missing:
+            event(f"No Polymarket US {h}m BTC market live right now - retrying")
+        self._noted_missing = missing
+        self.discovery_note = "" if not missing else "no live market (between rounds?)"
 
     def _consider(self, found, slug, info, t):
         horizon, start, end, ptb, settle = info
@@ -702,20 +841,28 @@ class Polymarket:
         info = market_info(m)
         if info:
             _, _, _, ptb, settle = info
-            if ptb:
+            if ptb and not mk.ptb:
                 mk.ptb = ptb
+                event(f"Price to beat {mk.horizon}m: {ptb:,.2f}")
             if settle:
                 mk.settle_price = settle
 
-    async def poll_book(self, mk: Market):
-        data = await self.get(f"/v1/markets/{mk.slug}/book")
-        md = (data or {}).get("marketData") or {}
-        bids = [(fnum(b.get("px")), fnum(b.get("qty"), 0.0)) for b in md.get("bids") or []]
-        offers = [(fnum(o.get("px")), fnum(o.get("qty"), 0.0)) for o in md.get("offers") or []]
-        bids = [b for b in bids if b[0] is not None]
-        offers = [o for o in offers if o[0] is not None]
+    # ---- order book --------------------------------------------------------
+    @staticmethod
+    def apply_book(mk: Market, md: dict, live: bool):
+        def levels(xs):
+            out = []
+            for lv in xs or []:
+                if not isinstance(lv, dict):
+                    continue
+                px, q = fnum(lv.get("px", lv.get("price"))), fnum(lv.get("qty", lv.get("size")), 0.0)
+                if px is None:
+                    continue
+                out.append((px / 100.0 if px > 1.0 else px, q or 0.0))
+            return out
+        bids, offers = levels(md.get("bids")), levels(md.get("offers") or md.get("asks"))
         t = now()
-        mk.state = md.get("state") or ""
+        mk.state = md.get("state") or mk.state
         if bids:
             bb = max(p for p, _ in bids)
             mk.yes_bid, mk.yes_bid_qty = bb, sum(q for p, q in bids if p == bb)
@@ -727,7 +874,89 @@ class Polymarket:
         else:
             mk.yes_ask, mk.yes_ask_qty = None, 0.0
         mk.book_ts = t
+        mk.book_live = live
         mk.book_hist.add(t, (mk.yes_bid, mk.yes_ask))
+
+    async def poll_book(self, mk: Market):
+        data = await self.get(f"/v1/markets/{mk.slug}/book")
+        md = (data or {}).get("marketData") if data else None
+        if md:
+            self.apply_book(mk, md, live=False)
+
+    async def stream_books(self, want_fn, stop: asyncio.Event):
+        """Live order book over the authenticated markets WebSocket."""
+        if not self.authed:
+            event("No Polymarket US API key - polling the order book instead (slower). "
+                  "Add PM_US_KEY / PM_US_SECRET for the live book.")
+            return
+        try:
+            from polymarket_us.auth import create_auth_headers
+        except Exception as e:
+            self.ws_note = "polymarket-us package missing"
+            event(f"Live order book unavailable ({e}) - polling instead")
+            return
+        try:
+            from websockets.asyncio.client import connect as ws_connect
+            hdr_kw = "additional_headers"
+        except Exception:
+            ws_connect, hdr_kw = websockets.connect, "extra_headers"
+        backoff, n = 2.0, 0
+        while not stop.is_set():
+            try:
+                headers = create_auth_headers(self.key, self.secret, "GET", PM_WS_PATH)
+                async with ws_connect(PM_WS_URL + PM_WS_PATH, ping_interval=20, ping_timeout=20,
+                                      open_timeout=15, max_size=2 ** 22, **{hdr_kw: headers}) as ws:
+                    self.ws_connected, self.ws_slugs, backoff = True, set(), 2.0
+                    self.ws_note = "live"
+                    event("Polymarket live order book: connected (instant updates)")
+                    rid = None
+                    while not stop.is_set():
+                        want = set(want_fn())
+                        if want != self.ws_slugs and want:
+                            if rid:
+                                await ws.send(json.dumps({"unsubscribe": {"requestId": rid}}))
+                            n += 1
+                            rid = f"scalp-{n}"
+                            await ws.send(json.dumps({"subscribe": {
+                                "requestId": rid, "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
+                                "marketSlugs": sorted(want)}}))
+                            self.ws_slugs = want
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), 1.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        try:
+                            msg = json.loads(raw)
+                        except (ValueError, TypeError):
+                            continue
+                        md = msg.get("marketData") if isinstance(msg, dict) else None
+                        if isinstance(md, dict):
+                            mk = self.all.get(md.get("marketSlug") or "")
+                            if mk is not None:
+                                self.apply_book(mk, md, live=True)
+                        elif isinstance(msg, dict) and msg.get("error"):
+                            event(f"Live order book error: {str(msg.get('error'))[:120]}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                txt = f"{type(e).__name__}: {e}"
+                if "401" in txt or "403" in txt:
+                    self.ws_connected, self.ws_note = False, "key refused"
+                    event(f"Live order book refused ({txt[:80]}) - check your API key; polling for 5 min")
+                    await asyncio.sleep(300)
+                    continue
+                event(f"Live order book disconnected ({txt[:80]}); reconnecting in {backoff:.0f}s")
+            self.ws_connected = False
+            self.ws_note = "reconnecting"
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60.0)
+
+    def book_fresh(self, mk: Market, t: float) -> float:
+        """Age of the book in seconds. A live-stream book is pushed on every
+        change, so it counts as current while the stream is connected."""
+        if mk.book_live and self.ws_connected and mk.slug in self.ws_slugs and mk.book_ts:
+            return 0.0
+        return t - mk.book_ts if mk.book_ts else 1e9
 
 
 # =============================================================================
@@ -882,6 +1111,32 @@ class Tracker:
         self.done_settle = False
         self.cp = {}
         self.tp_hit = self.stop_hit = self.inval_hit = None
+        self.cur_bid = None
+        self.exit_said = ""
+
+    def live_status(self, t):
+        """(status text, done?) for the active-call panel."""
+        el = t - self.t0
+        hold = self.sig["max_hold_sec"]
+        if self.tp_hit is not None:
+            return "TARGET HIT - take profit", True
+        if self.stop_hit is not None:
+            return "STOP HIT - exit now", True
+        if self.inval_hit is not None:
+            return "BTC snapped back - exit now", True
+        if el >= hold:
+            return "TIME UP - exit at market", True
+        return f"holding · {hold - el:.0f}s left", False
+
+    def _say_exit(self, t):
+        txt, done = self.live_status(t)
+        if done and not self.exit_said:
+            self.exit_said = txt
+            d = self.sig["direction"]
+            pnl = (self.cur_bid - self.entry) if self.cur_bid is not None else None
+            p = f" (bid {self.cur_bid:.2f}, {pnl * 100:+.0f}c)" if pnl is not None else ""
+            event(f"EXIT {d} {self.sig['horizon']}m: {txt}{p}")
+            notify("exit", f"{d} {self.sig['horizon']}m: {txt}", f"Entry {self.entry:.2f}{p}")
 
     def update(self, t, spot_idx):
         el = t - self.t0
@@ -889,6 +1144,7 @@ class Tracker:
             return
         _, bid, _ = self.mk.side_quote(self.dir)
         if bid is not None and t - self.mk.book_ts < 3:
+            self.cur_bid = bid
             self.path.append((el, bid))
             if self.tp_hit is None and bid >= self.sig["tp"]:
                 self.tp_hit = el
@@ -901,6 +1157,8 @@ class Tracker:
         for c in CHECKPOINTS:
             if c not in self.cp and el >= c:
                 self.cp[c] = self.path[-1][1] if self.path else None
+        if el <= self.sig["max_hold_sec"] + 1:
+            self._say_exit(t)
 
     def px_at(self, el):
         best = None
@@ -923,7 +1181,13 @@ class Tracker:
         else:
             when, kind = hold, "TIMER"
             exit_px = self.px_at(hold)
-        pnl = (exit_px - e - FEE_PER_CONTRACT) if exit_px is not None else None
+        pnl = (exit_px - e - FEE_PER_CONTRACT - taker_fee(e)) if exit_px is not None else None
+        CALLS.setdefault(self.sig["signal_id"], {}).update(
+            {"plan_exit": kind, "plan_pnl": pnl, "mfe": mfe, "mae": mae, "plan_exit_sec": when})
+        event(f"RESULT {self.sig['direction']} {self.sig['horizon']}m: {kind} after {when:.0f}s -> "
+              + (f"{pnl * 100:+.1f}c per contract" if pnl is not None else "no price"))
+        notify("result", f"{self.sig['direction']} {self.sig['horizon']}m {kind}",
+               f"{pnl * 100:+.1f}c per contract" if pnl is not None else "no price")
         log.write({"row_type": "OUTCOME", "signal_id": self.sig["signal_id"], "logged_utc": utc_iso(),
                    "slug": self.sig["slug"], "horizon": self.sig["horizon"],
                    "direction": self.sig["direction"], "entry": e,
@@ -935,6 +1199,8 @@ class Tracker:
     def finish_settle(self, log: CsvLog, up_won: bool, source: str, settle_px):
         self.done_settle = True
         won = up_won if self.dir > 0 else (not up_won)
+        CALLS.setdefault(self.sig["signal_id"], {}).update(
+            {"settle_up": int(up_won), "settle_pnl": (1.0 if won else 0.0) - self.entry, "settle_source": source})
         log.write({"row_type": "SETTLE", "signal_id": self.sig["signal_id"], "logged_utc": utc_iso(),
                    "slug": self.sig["slug"], "horizon": self.sig["horizon"],
                    "direction": self.sig["direction"], "entry": self.entry,
@@ -961,8 +1227,12 @@ class Caller:
         div = self.spot.divergence(t)
         if div > MAX_FEED_DIVERGENCE:
             return f"PAUSED: feeds diverge ${div:.0f}"
-        if mk is not None and (t - mk.book_ts) > MAX_BOOK_AGE_SEC:
-            return f"PAUSED: book {t - mk.book_ts:.1f}s old"
+        if mk is not None:
+            if self.pm.cooling():
+                return f"PAUSED: Polymarket rate limit ({self.pm.cooling():.0f}s)"
+            age = self.pm.book_fresh(mk, t)
+            if age > MAX_BOOK_AGE_SEC:
+                return "PAUSED: no order book yet" if age > 1e8 else f"PAUSED: book {age:.1f}s old"
         return None
 
     def velocity(self, t, w):
@@ -1030,86 +1300,101 @@ class Caller:
 
     # ---- main evaluation for one market --------------------------------
     def evaluate(self, mk: Market, t):
+        G = mk.gates
+        for i in range(6):
+            G[i] = "wait"
+
+        def fail(i, why, state="fail"):
+            G[i] = state
+            return why
+
         h = self.health(t, mk)
         if h:
-            return h
+            return fail(0, h)
         if mk.ptb is None:
-            return "waiting for price to beat"
+            return fail(0, "waiting for price to beat", "warn")
         sigma, atr = self.spot.sigma_1s(t), self.spot.atr_1m(t)
         if sigma is None or atr is None:
-            return "warming up volatility (needs ~4 min of data)"
+            return fail(0, "warming up volatility (needs ~4 min of data)", "warn")
         fair_up = self.fair(mk, t)
         if fair_up is None:
-            return "no fair value"
+            return fail(0, "no fair value", "warn")
+        G[0] = "pass"
         mk.fair_hist.add(t, fair_up)
         tau = mk.tau(t)
-        lo, hi = TAU_WINDOWS[mk.horizon]
-        if not (lo <= tau <= hi):
-            return f"outside scalp window ({mmss(hi)}-{mmss(lo)} left)"
+        lo, hi = tau_window(mk.horizon)
+        if tau > hi:
+            return fail(1, f"calls open at {mmss(hi)} left (in {tau - hi:.0f}s)", "wait")
+        if tau < lo:
+            return fail(1, "call window closed for this round", "wait")
         if t - mk.last_signal_ts < COOLDOWN_SEC:
-            return f"cooldown {COOLDOWN_SEC - (t - mk.last_signal_ts):.0f}s"
-        if mk.yes_bid is None or mk.yes_ask is None:
-            return "book empty"
-        spread = mk.yes_ask - mk.yes_bid
-        if spread > MAX_SPREAD + 1e-9:
-            return f"spread {spread * 100:.0f}c > {MAX_SPREAD * 100:.0f}c"
+            return fail(1, f"cooldown {COOLDOWN_SEC - (t - mk.last_signal_ts):.0f}s after last call", "warn")
+        G[1] = "pass"
+
         trig = self.triggers(t, sigma, atr)
         if not trig:
-            return "no momentum burst"
+            return fail(2, "no momentum burst", "wait")
         dirs = {d for d, *_ in trig}
         if len(dirs) > 1:
-            return "mixed triggers"
+            return fail(2, "mixed triggers")
         d = dirs.pop()
         w = max(x[2] for x in trig)
         label = " + ".join(x[1] for x in trig)
         level = max(x[3] for x in trig) if d > 0 else min(x[3] for x in trig)
-
         idx_now = self.spot.index_est(self.spot.fine.last())
         idx_then = self.spot.index_est(self.spot.fine.at(t - w))
         dist = idx_now - mk.ptb
         away = (d > 0 and dist > 0) or (d < 0 and dist < 0)
         crossed = idx_then is not None and ((idx_then - mk.ptb) * dist < 0)
-        decisive = abs(dist) >= DECISIVE_CROSS_ATR * atr
         if not away:
-            return "move is toward the strike, not away/across"
-        if crossed and not decisive:
-            return "strike cross not decisive yet"
-
+            return fail(2, "move is toward the strike, not away/across")
+        if crossed and abs(dist) < DECISIVE_CROSS_ATR * atr:
+            return fail(2, "strike cross not decisive yet")
         crosses = self.crosses(mk, t)
         if crosses > CHOP_MAX_CROSSES:
-            return f"chop: strike crossed {crosses}x in {CHOP_LOOKBACK_SEC}s"
+            return fail(2, f"chop: strike crossed {crosses}x in {CHOP_LOOKBACK_SEC}s")
+        G[2] = "pass"
+
         ratio, vol = self.spot.flow(t)
         dir_ratio = ratio if d > 0 else 1.0 - ratio
+        side = "buy" if d > 0 else "sell"
         if abs(dist) < PIN_ATR_MULT * atr and dir_ratio < PIN_FLOW_CONFIRM:
-            return "strike pin without volume confirmation"
+            return fail(3, "strike pin without volume confirmation")
         if vol < MIN_FLOW_BTC:
-            return f"thin tape ({vol:.2f} BTC in {FLOW_WINDOW_SEC}s)"
+            return fail(3, f"thin tape ({vol:.2f} BTC in {FLOW_WINDOW_SEC}s)")
         if dir_ratio < TAKER_RATIO_MIN:
-            return f"tape {dir_ratio * 100:.0f}% < {TAKER_RATIO_MIN * 100:.0f}% taker {'buy' if d > 0 else 'sell'}"
+            return fail(3, f"tape {dir_ratio * 100:.0f}% taker {side} < {TAKER_RATIO_MIN * 100:.0f}%")
+        G[3] = "pass"
 
+        if mk.yes_bid is None or mk.yes_ask is None:
+            return fail(4, "book empty")
+        spread = mk.yes_ask - mk.yes_bid
+        if spread > MAX_SPREAD + 1e-9:
+            return fail(4, f"spread {spread * 100:.0f}c > {MAX_SPREAD * 100:.0f}c")
         ask, _, depth = mk.side_quote(d)
         if ask is None or not (ASK_MIN <= ask <= ASK_MAX):
-            return f"ask {ask if ask is None else round(ask, 2)} outside {ASK_MIN}-{ASK_MAX}"
+            return fail(4, f"ask {'--' if ask is None else f'{ask:.2f}'} outside {ASK_MIN:.2f}-{ASK_MAX:.2f}")
         if depth < MIN_BOOK_DEPTH:
-            return f"ask depth ${depth:.0f} < ${MIN_BOOK_DEPTH:.0f}"
-        fair_side = fair_up if d > 0 else 1.0 - fair_up
-        edge = fair_side - ask
-        if edge < MIN_EDGE:
-            return f"edge {edge * 100:+.0f}c < {MIN_EDGE * 100:.0f}c"
+            return fail(4, f"ask depth ${depth:.0f} < ${MIN_BOOK_DEPTH:.0f}")
+        G[4] = "pass"
 
-        # stale book: fair value moved, the book has not followed
+        fair_side = fair_up if d > 0 else 1.0 - fair_up
+        edge = fair_side - ask - taker_fee(ask)
+        if edge < MIN_EDGE:
+            return fail(5, f"edge {edge * 100:+.0f}c after fee < {MIN_EDGE * 100:.0f}c")
         f_then = mk.fair_hist.at(t - w)
         if f_then is None:
             f_then = self.fair(mk, t - w, self.spot.fine.at(t - w))
         ask_then = mk.side_ask_at(d, t - w)
         if f_then is None or ask_then is None:
-            return "not enough book history for stale check"
+            return fail(5, "not enough book history for stale check", "warn")
         fair_move = (fair_up - f_then) * d
         book_move = ask - ask_then
         if fair_move < MIN_FAIR_MOVE:
-            return f"fair moved only {fair_move * 100:.0f}c"
+            return fail(5, f"fair moved only {fair_move * 100:.0f}c")
         if book_move > STALE_REPRICE_RATIO * fair_move:
-            return f"book already repriced ({book_move * 100:+.0f}c of {fair_move * 100:.0f}c)"
+            return fail(5, f"book already repriced ({book_move * 100:+.0f}c of {fair_move * 100:.0f}c)")
+        G[5] = "pass"
 
         self.fire(mk, t, d, label, w, level, ask, depth, fair_side, edge, sigma, atr,
                   ratio, vol, tau, fair_move, book_move)
@@ -1150,7 +1435,7 @@ class Caller:
         text = "\n".join([
             f"{col}{C.BOLD}{'=' * 18}  SCALP {dir_txt}  {mk.horizon}m  {'=' * 18}{C.RST}",
             f"{C.W}{mk.slug}{C.RST}   {datetime.now().strftime('%H:%M:%S')}   T-left {mmss(tau)}",
-            f"  Fair {fair_side:.2f} vs ask {ask:.2f}  ->  {col}{C.BOLD}edge +{edge * 100:.0f}c{C.RST}"
+            f"  Fair {fair_side:.2f} vs ask {ask:.2f}  ->  {col}{C.BOLD}edge +{edge * 100:.0f}c after fee{C.RST}"
             f"   (fair moved {fair_move * 100:+.0f}c, book {book_move * 100:+.0f}c)",
             f"  Trigger: {label}{lead_txt}",
             f"  {C.BOLD}ENTRY {C.RST} buy {dir_txt} at or below {C.BOLD}{max_entry:.2f}{C.RST}"
@@ -1165,6 +1450,11 @@ class Caller:
             f"{col}{'=' * 56}{C.RST}",
         ])
         self.disp.alert(text)
+        event(f">>> SCALP {dir_txt} {mk.horizon}m: buy <= {max_entry:.2f} (ask {ask:.2f}), target {tp:.2f}, "
+              f"stop {stop:.2f} or BTC {cmp} {inval:,.0f}, max hold {hold}s | edge +{edge * 100:.0f}c | {label}")
+        notify("call", f"SCALP {dir_txt} {mk.horizon}m  buy <= {max_entry:.2f}",
+               f"Target {tp:.2f} · stop {stop:.2f} or BTC {cmp} {inval:,.0f} · hold {hold}s · "
+               f"edge +{edge * 100:.0f}c")
 
         sig = {
             "row_type": "SIGNAL", "signal_id": sid, "logged_utc": utc_iso(t), "version": VERSION,
@@ -1180,6 +1470,7 @@ class Caller:
             "spot_invalidation": inval, "max_hold_sec": hold, "entry": entry,
         }
         self.log.write(sig)
+        CALLS[sid] = dict(sig)
         sig.update({"_t": t, "_dir": d})
         self.trackers.append(Tracker(sig, mk))
 
@@ -1204,104 +1495,13 @@ class Caller:
 
 
 # =============================================================================
-# UPDATER (GitHub, click-to-install)
-# =============================================================================
-def _gh_token():
-    p = os.path.join(HERE, "github_token.txt")
-    try:
-        with open(p, encoding="utf-8") as f:
-            return f.read().strip() or None
-    except OSError:
-        return os.environ.get("SCALP_AI_GITHUB_TOKEN")
-
-
-def _gh_get(path: str) -> bytes:
-    import urllib.parse
-    import urllib.request
-    url = (f"https://api.github.com/repos/{GITHUB_REPO}/contents/"
-           f"{urllib.parse.quote(path)}?ref={GITHUB_BRANCH}")
-    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw",
-                                               "User-Agent": f"ScalpAI/{VERSION}"})
-    tok = _gh_token()
-    if tok:
-        req.add_header("Authorization", f"Bearer {tok}")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return r.read()
-
-
-def _vtuple(v):
-    try:
-        return tuple(int(x) for x in str(v).strip().split("."))
-    except ValueError:
-        return (0,)
-
-
-def check_update():
-    """Return (remote_version, manifest) or (None, None)."""
-    try:
-        man = json.loads(_gh_get("version.json").decode("utf-8"))
-        rv = man.get("version")
-        if rv and _vtuple(rv) > _vtuple(VERSION):
-            return rv, man
-    except Exception as e:
-        log_error("check_update", e)
-    return None, None
-
-
-def install_update(force=False) -> tuple[bool, str]:
-    try:
-        man = json.loads(_gh_get("version.json").decode("utf-8"))
-    except Exception as e:
-        return False, f"could not reach GitHub ({e})"
-    rv = man.get("version", "?")
-    if not force and _vtuple(rv) <= _vtuple(VERSION):
-        return False, f"already up to date (v{VERSION})"
-    files = man.get("files") or ["btc_scalp_caller.py"]
-    staged = {}
-    for name in files:
-        if os.path.isabs(name) or ".." in name.replace("\\", "/").split("/"):
-            continue
-        try:
-            staged[name] = _gh_get(name)
-        except Exception as e:
-            return False, f"download failed for {name} ({e}); nothing changed"
-    if "btc_scalp_caller.py" in staged:
-        try:
-            compile(staged["btc_scalp_caller.py"], "btc_scalp_caller.py", "exec")
-        except SyntaxError as e:
-            return False, f"new version failed a syntax check ({e}); nothing changed"
-    backup = os.path.join(HERE, "backup", f"v{VERSION}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-    changed = []
-    for name, data in staged.items():
-        dst = os.path.join(HERE, name)
-        try:
-            with open(dst, "rb") as f:
-                if f.read() == data:
-                    continue  # unchanged: never rewrite a running .bat
-        except OSError:
-            pass
-        if os.path.exists(dst):
-            os.makedirs(os.path.dirname(os.path.join(backup, name)), exist_ok=True)
-            shutil.copy2(dst, os.path.join(backup, name))
-        os.makedirs(os.path.dirname(dst) or HERE, exist_ok=True)
-        tmp = dst + ".new"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dst)
-        changed.append(name)
-    if any(n.endswith("requirements.txt") for n in changed):
-        subprocess.call([sys.executable, "-m", "pip", "install", "-q", "-r",
-                         os.path.join(HERE, "requirements.txt")])
-    return True, f"updated v{VERSION} -> v{rv} ({', '.join(changed) or 'no file changes'})"
-
-
-# =============================================================================
-# KEYBOARD
+# KEYBOARD (terminal mode)
 # =============================================================================
 class Keys:
-    def __init__(self):
+    def __init__(self, enabled=True):
         self.q: deque = deque()
-        if not IS_WIN and sys.stdin and sys.stdin.isatty():
+        self.enabled = enabled
+        if enabled and not IS_WIN and sys.stdin and sys.stdin.isatty():
             threading.Thread(target=self._posix, daemon=True).start()
 
     def _posix(self):
@@ -1310,36 +1510,65 @@ class Keys:
                 self.q.append(ch)
 
     def poll(self):
-        if IS_WIN:
+        if self.enabled and IS_WIN:
             try:
                 import msvcrt
                 while msvcrt.kbhit():
-                    ch = msvcrt.getwch()
-                    self.q.append(ch.lower())
+                    self.q.append(msvcrt.getwch().lower())
             except Exception:
                 pass
         return self.q.popleft() if self.q else None
+
+
+class NullDisplay:
+    """Display used behind the desktop window (events/alerts go to the app)."""
+    def status(self, lines):
+        pass
+
+    def alert(self, text, beep=True):
+        pass
+
+    def info(self, text):
+        pass
+
+
+def load_calls(path=None) -> None:
+    """Fill CALLS from scalp_log.csv so the window shows earlier calls."""
+    path = path or LOG_PATH
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                sid = r.get("signal_id")
+                if not sid or r.get("row_type") not in ("SIGNAL", "OUTCOME", "SETTLE"):
+                    continue
+                row = CALLS.setdefault(sid, {})
+                for k, v in r.items():
+                    if v not in ("", None):
+                        row[k] = v
+    except Exception as e:
+        log_error("load_calls", e)
 
 
 # =============================================================================
 # MAIN LOOPS
 # =============================================================================
 class App:
-    def __init__(self, snapshots: float = 0.0):
+    def __init__(self, snapshots: float = 0.0, headless: bool = False):
         self.stop = asyncio.Event()
+        self.headless = headless
         self.feeds: dict[str, Feed] = {n: Feed(n) for n in ("coinbase", "kraken", "bitstamp")}
         self.feeds["binanceus"] = BinanceUSFeed()
         self.spot = SpotEngine(self.feeds)
-        self.disp = Display()
+        self.disp = NullDisplay() if headless else Display()
         self.log = CsvLog()
-        self.keys = Keys()
+        self.keys = Keys(enabled=not headless)
         self.snapshots = snapshots
-        self.update_available = None
-        self.restart = False
         self.pm: Polymarket | None = None
         self.caller: Caller | None = None
-        self.book_tasks: dict[str, asyncio.Task] = {}
         self.status_by_slug: dict[str, str] = {}
+        self.started = now()
 
     async def supervise(self, name, coro_fn, *args):
         while not self.stop.is_set():
@@ -1350,7 +1579,16 @@ class App:
                 raise
             except Exception as e:
                 log_error(name, e)
+                event(f"{name} error: {type(e).__name__}: {str(e)[:100]} (restarting)")
                 await asyncio.sleep(1.0)
+
+    def wanted_markets(self) -> dict[str, Market]:
+        t = now()
+        want = {mk.slug: mk for mk in self.pm.current.values()}
+        for slug, mk in self.caller.tracked_markets().items():
+            if t <= mk.end + 30:
+                want[slug] = mk
+        return want
 
     async def sampler(self):
         last_ll = 0.0
@@ -1364,40 +1602,54 @@ class App:
 
     async def discovery(self):
         while not self.stop.is_set():
-            try:
-                await self.pm.discover()
-            except Exception as e:
-                log_error("discovery", e)
             t = now()
-            # refresh price-to-beat for current markets until it is stamped
+            cur = self.pm.current
+            need = (len(cur) < 2 or any(mk.end - t < 3 for mk in cur.values()))
+            if need and not self.pm.cooling():
+                try:
+                    await self.pm.discover()
+                except Exception as e:
+                    log_error("discovery", e)
             for mk in list(self.pm.current.values()):
-                if mk.ptb is None and t > mk.start:
+                if mk.ptb is None and t > mk.start + 2 and not self.pm.cooling():
                     try:
                         await self.pm.refresh_market(mk)
                     except Exception as e:
-                        log_error("refresh ptb", e)
+                        if "429" not in str(e) and "cooling" not in str(e):
+                            log_error("refresh ptb", e)
                 if mk.ptb and not mk.basis_done:
                     self.spot.calibrate_basis(mk.start, mk.ptb)
                     mk.basis_done = True
-            soon = any(mk.end - t < 5 for mk in self.pm.current.values())
-            fast = len(self.pm.current) < 2 or soon or any(m.ptb is None for m in self.pm.current.values())
-            await asyncio.sleep(2.0 if fast else 8.0)
+                    if self.spot.basis_n:
+                        event(f"Composite -> BRTI basis now {self.spot.basis:+.2f} (learned from {mk.horizon}m open)")
+            t = now()
+            cur = self.pm.current
+            fast = len(cur) < 2 or any(m.ptb is None for m in cur.values())
+            nxt = min([mk.end for mk in cur.values()] or [t + 3])
+            await asyncio.sleep(3.0 if fast else clamp(nxt - t + 0.5, 1.0, 10.0))
 
-    async def book_loop(self, mk: Market):
+    async def book_rest_loop(self):
+        """Order book over REST for markets the live stream is not feeding."""
         while not self.stop.is_set():
             t = now()
-            keep = (mk in self.pm.current.values()) or (mk.slug in self.caller.tracked_markets())
-            if not keep or t > mk.end + 60:
-                return
-            try:
-                await self.pm.poll_book(mk)
-                mk.poll_interval = max(BOOK_POLL_SEC, mk.poll_interval * 0.9)
-            except RuntimeError:  # 429
-                mk.poll_interval = min(2.0, mk.poll_interval * 2)
-            except Exception as e:
-                log_error(f"book {mk.slug}", e)
-                await asyncio.sleep(0.5)
-            await asyncio.sleep(mk.poll_interval)
+            for mk in list(self.wanted_markets().values()):
+                if self.pm.ws_connected and mk.slug in self.pm.ws_slugs and mk.book_live:
+                    continue
+                if self.pm.cooling() or t < mk.next_poll:
+                    continue
+                lo, hi = tau_window(mk.horizon)
+                hot = (lo - 5 <= mk.tau(t) <= hi + 15) or mk.slug in self.caller.tracked_markets()
+                mk.next_poll = t + (REST_POLL_FAST_SEC if hot else REST_POLL_SLOW_SEC)
+                try:
+                    await self.pm.poll_book(mk)
+                except RuntimeError:
+                    pass
+                except Exception as e:
+                    log_error(f"book {mk.slug}", e)
+            await asyncio.sleep(0.2)
+
+    async def stream_loop(self):
+        await self.pm.stream_books(lambda: list(self.wanted_markets().keys()), self.stop)
 
     async def settlement_loop(self):
         while not self.stop.is_set():
@@ -1406,11 +1658,11 @@ class App:
                 if tr.done_settle or t < tr.mk.end + 5:
                     continue
                 mk = tr.mk
-                if mk.settle_price is None and t < mk.end + 15 * 60:
+                if mk.settle_price is None and t < mk.end + 15 * 60 and not self.pm.cooling():
                     try:
                         await self.pm.refresh_market(mk)
-                    except Exception as e:
-                        log_error("settle refresh", e)
+                    except Exception:
+                        pass
                 if mk.settle_price is not None and mk.ptb is not None:
                     tr.finish_settle(self.log, mk.settle_price >= mk.ptb, "polymarket", mk.settle_price)
                 elif t > mk.end + 15 * 60:
@@ -1419,13 +1671,62 @@ class App:
                         tr.finish_settle(self.log, est >= mk.ptb, "estimated", est)
                     else:
                         tr.done_settle = True
-            await asyncio.sleep(20)
+            await asyncio.sleep(30)
 
-    async def update_loop(self):
-        while not self.stop.is_set():
-            rv, _ = await asyncio.to_thread(check_update)
-            self.update_available = rv
-            await asyncio.sleep(UPDATE_CHECK_SEC)
+    # ---- snapshot for the desktop window -----------------------------------
+    def build_snapshot(self, t) -> dict:
+        sp = self.spot
+        comp = sp.fine.last()
+        ratio, vol = sp.flow(t)
+        feeds = [{"name": FEED_NAMES[f.name], "price": f.price(t), "live": f.live(t)} for f in self.feeds.values()]
+        mkts = {}
+        for h, mk in self.pm.current.items():
+            idx = sp.index_est(comp) if comp else None
+            series = [(ts, v + sp.basis) for ts, v in zip(sp.sec.ts, sp.sec.v) if ts >= mk.start - 120]
+            if len(series) > 700:
+                step = len(series) / 700.0
+                series = [series[int(i * step)] for i in range(700)] + [series[-1]]
+            lo, hi = tau_window(h)
+            up_ask, up_bid, up_depth = mk.side_quote(1)
+            dn_ask, dn_bid, dn_depth = mk.side_quote(-1)
+            fair = mk.fair_hist.last() if (mk.fair_hist.ts and t - mk.fair_hist.ts[-1] < 3) else None
+            if fair is None and mk.ptb:
+                try:
+                    fair = self.caller.fair(mk, t)
+                except Exception:
+                    fair = None
+            age = self.pm.book_fresh(mk, t)
+            mkts[h] = {
+                "slug": mk.slug, "start": mk.start, "end": mk.end, "ptb": mk.ptb, "idx": idx,
+                "fair_up": fair, "yes_bid": mk.yes_bid, "yes_ask": mk.yes_ask,
+                "up": (up_ask, up_bid, up_depth), "down": (dn_ask, dn_bid, dn_depth),
+                "book_age": None if age > 1e8 else age, "book_live": mk.book_live and self.pm.ws_connected,
+                "state": mk.state, "status": self.status_by_slug.get(mk.slug, ""), "gates": list(mk.gates),
+                "tau_lo": lo, "tau_hi": hi, "series": series, "crosses": self.caller.crosses(mk, t) if mk.ptb else None,
+                "calls": [(c.get("_t"), c.get("direction")) for c in
+                          (tr.sig for tr in self.caller.trackers if tr.mk is mk)],
+            }
+        active = []
+        for tr in self.caller.trackers:
+            el = t - tr.t0
+            if el > tr.sig["max_hold_sec"] + 20:
+                continue
+            txt, done = tr.live_status(t)
+            active.append({**{k: v for k, v in tr.sig.items() if not k.startswith("_")},
+                           "t0": tr.t0, "elapsed": el, "cur_bid": tr.cur_bid,
+                           "pnl": (tr.cur_bid - tr.entry) if tr.cur_bid is not None else None,
+                           "live_status": txt, "done": done})
+        return {
+            "ts": t, "started": self.started, "feeds": feeds, "composite": comp,
+            "index": sp.index_est(comp) if comp else None, "basis": sp.basis, "basis_n": sp.basis_n,
+            "sigma": sp.sigma_1s(t), "atr": sp.atr_1m(t), "vel3": self.caller.velocity(t, 3),
+            "vel15": self.caller.velocity(t, 15), "flow_ratio": ratio, "flow_vol": vol,
+            "lead": sp.lead_lag, "divergence": sp.divergence(t), "live_feeds": len(sp.live_feeds(t)),
+            "health": self.caller.health(t), "authed": self.pm.authed, "ws": self.pm.ws_connected,
+            "ws_note": self.pm.ws_note, "cooling": self.pm.cooling(), "markets": mkts, "active": active,
+            "discovery_note": self.pm.discovery_note, "signal_count": self.caller.signal_count,
+            "warm": sp.sigma_1s(t) is not None and sp.atr_1m(t) is not None,
+        }
 
     def status_lines(self, t):
         feeds = " ".join(
@@ -1436,18 +1737,16 @@ class App:
         sig = self.spot.sigma_1s(t)
         ratio, vol = self.spot.flow(t)
         ll = self.spot.lead_lag
-        head = (f"{C.CY}{C.BOLD}Scalp AI v{VERSION}{C.RST} {feeds}  "
-                f"BTC {comp:,.2f}" if comp else f"{C.CY}{C.BOLD}Scalp AI v{VERSION}{C.RST} {feeds}  BTC --")
+        head = f"{C.CY}{C.BOLD}Scalp AI v{VERSION}{C.RST} {feeds}  BTC " + (f"{comp:,.2f}" if comp else "--")
         head += (f"  basis {self.spot.basis:+.1f}  vol {sig:.2f}" if sig else "  vol --")
         head += f"  tape {ratio * 100:.0f}%buy {vol:.1f}BTC  BN-lead {ll if ll is not None else '--'}s"
-        head += f"  calls {self.caller.signal_count}"
+        head += f"  book {'LIVE' if self.pm.ws_connected else 'polled'}  calls {self.caller.signal_count}"
         lines = [head]
         for h in (5, 15):
             mk = self.pm.current.get(h)
             if not mk:
                 lines.append(f"  {h:>2}m  {C.DIM}{self.pm.discovery_note or 'searching...'}{C.RST}")
                 continue
-            tau = mk.tau(t)
             idx = self.spot.index_est(comp) if comp else None
             fair = mk.fair_hist.last()
             ptb = f"{mk.ptb:,.2f}" if mk.ptb else "--"
@@ -1456,28 +1755,17 @@ class App:
                     else "--/--")
             st = self.status_by_slug.get(mk.slug, "")
             stc = C.G if st == "SIGNAL" else (C.R if st.startswith("PAUSED") else C.DIM)
-            lines.append(f"  {h:>2}m  T-{mmss(tau)}  PTB {ptb} ({dist})  "
-                         f"fair UP {fair:.2f}" if fair is not None else
-                         f"  {h:>2}m  T-{mmss(tau)}  PTB {ptb} ({dist})  fair UP --")
-            lines[-1] += f"  UP bid/ask {book}  {stc}{st}{C.RST}"
-        if self.update_available:
-            lines.append(f"  {C.Y}{C.BOLD}Update v{self.update_available} available - press U to install{C.RST}")
-        lines.append(f"  {C.DIM}U = update   Q = quit   log: {os.path.basename(LOG_PATH)}{C.RST}")
+            fair_txt = f"{fair:.2f}" if fair is not None else "--"
+            lines.append(f"  {h:>2}m  T-{mmss(mk.tau(t))}  PTB {ptb} ({dist})  fair UP {fair_txt}"
+                         f"  UP bid/ask {book}  {stc}{st}{C.RST}")
+        lines.append(f"  {C.DIM}Q = quit   log: {os.path.basename(LOG_PATH)}{C.RST}")
         return lines
 
     async def engine_loop(self):
-        last_draw = last_snap = 0.0
+        global SNAPSHOT
+        last_draw = last_snap = last_ui = 0.0
         while not self.stop.is_set():
             t = now()
-            # spawn book pollers
-            want = {mk.slug: mk for mk in self.pm.current.values()}
-            want.update(self.caller.tracked_markets())
-            for slug, mk in want.items():
-                if t > mk.end + 60:
-                    continue
-                task = self.book_tasks.get(slug)
-                if task is None or task.done():
-                    self.book_tasks[slug] = asyncio.create_task(self.supervise(f"book {slug}", self.book_loop, mk))
             for mk in list(self.pm.current.values()):
                 try:
                     self.status_by_slug[mk.slug] = self.caller.evaluate(mk, t)
@@ -1485,6 +1773,12 @@ class App:
                     log_error("evaluate", e)
                     self.status_by_slug[mk.slug] = "eval error (see scalp_errors.log)"
             self.caller.update_trackers(t)
+            if t - last_ui >= 0.25:
+                last_ui = t
+                try:
+                    SNAPSHOT = self.build_snapshot(t)
+                except Exception as e:
+                    log_error("snapshot", e)
             if self.snapshots and t - last_snap >= self.snapshots:
                 last_snap = t
                 for mk in self.pm.current.values():
@@ -1500,44 +1794,77 @@ class App:
                                     "feed_divergence": self.spot.divergence(t),
                                     "yes_bid": mk.yes_bid, "yes_ask": mk.yes_ask, "fair": mk.fair_hist.last(),
                                     "trigger": self.status_by_slug.get(mk.slug, "")})
-            key = self.keys.poll()
-            if key == "q":
-                self.stop.set()
-            elif key == "u":
-                if self.update_available:
-                    self.disp.info(f"{C.Y}Installing update v{self.update_available}...{C.RST}")
-                    ok, msg = await asyncio.to_thread(install_update)
-                    self.disp.info((C.G if ok else C.R) + msg + C.RST)
-                    if ok:
-                        self.restart = True
-                        self.stop.set()
-                else:
-                    self.disp.info(f"{C.DIM}No update available (v{VERSION} is current).{C.RST}")
-            if t - last_draw > 0.5:
-                last_draw = t
-                self.disp.status(self.status_lines(t))
+            if not self.headless:
+                if self.keys.poll() == "q":
+                    self.stop.set()
+                if t - last_draw > 0.5:
+                    last_draw = t
+                    self.disp.status(self.status_lines(t))
             await asyncio.sleep(0.1)
 
     async def run(self):
-        timeout = aiohttp.ClientTimeout(total=4, connect=3)
+        timeout = aiohttp.ClientTimeout(total=6, connect=4)
         async with aiohttp.ClientSession(timeout=timeout,
                                          headers={"User-Agent": f"ScalpAI/{VERSION}"}) as session:
             self.pm = Polymarket(session)
             self.caller = Caller(self.spot, self.pm, self.disp, self.log)
+            event(f"Scalp AI engine v{VERSION} started - calls only, no orders. "
+                  "Needs ~4 min of price data before the first call.")
             self.disp.info(f"{C.CY}{C.BOLD}Scalp AI v{VERSION}{C.RST} - Polymarket US BTC 5m/15m scalp caller "
                            f"(calls only, no orders). Warming up ~4 min for volatility...")
             tasks = [asyncio.create_task(self.supervise(f"feed {n}", run_feed, f, self.stop))
                      for n, f in self.feeds.items()]
             tasks += [asyncio.create_task(self.supervise(n, fn)) for n, fn in (
-                ("sampler", self.sampler), ("discovery", self.discovery),
-                ("settlement", self.settlement_loop), ("updates", self.update_loop))]
+                ("sampler", self.sampler), ("discovery", self.discovery), ("order book", self.book_rest_loop),
+                ("live book", self.stream_loop), ("settlement", self.settlement_loop))]
             try:
                 await self.supervise("engine", self.engine_loop)
             finally:
                 self.stop.set()
-                for tk in tasks + list(self.book_tasks.values()):
+                for tk in tasks:
                     tk.cancel()
-                await asyncio.gather(*tasks, *self.book_tasks.values(), return_exceptions=True)
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+ENGINE: dict = {}
+
+
+def run_in_background() -> threading.Thread:
+    """Start the engine on its own thread + event loop (used by the desktop app)."""
+    load_settings()
+    load_calls()
+
+    def go():
+        while True:
+            app = App(headless=True)
+            ENGINE["app"] = app
+            loop = asyncio.SelectorEventLoop() if IS_WIN else asyncio.new_event_loop()
+            ENGINE["loop"] = loop
+            try:
+                asyncio.set_event_loop(loop)
+                loop.run_until_complete(app.run())
+            except Exception as e:
+                log_error("engine thread", e)
+                event(f"Engine crashed ({type(e).__name__}: {e}) - restarting in 5s")
+            finally:
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+            if ENGINE.get("quit"):
+                return
+            time.sleep(5)
+
+    th = threading.Thread(target=go, name="scalp-engine", daemon=True)
+    th.start()
+    return th
+
+
+def stop_engine() -> None:
+    ENGINE["quit"] = True
+    app, loop = ENGINE.get("app"), ENGINE.get("loop")
+    if app and loop and loop.is_running():
+        loop.call_soon_threadsafe(app.stop.set)
 
 
 # =============================================================================
@@ -1616,42 +1943,30 @@ def run_stats(path=LOG_PATH):
 # ENTRY POINT
 # =============================================================================
 def main():
-    ap = argparse.ArgumentParser(description="Scalp AI - Polymarket US BTC scalp caller")
+    ap = argparse.ArgumentParser(description="Scalp AI engine - Polymarket US BTC scalp caller")
     ap.add_argument("--stats", action="store_true", help="report results from scalp_log.csv")
-    ap.add_argument("--update", action="store_true", help="install the newest version from GitHub")
-    ap.add_argument("--force-update", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--snapshots", type=float, default=0.0, metavar="SEC",
                     help="also log a market snapshot every SEC seconds")
     ap.add_argument("--version", action="version", version=f"Scalp AI v{VERSION}")
     args = ap.parse_args()
-
     if args.stats:
         run_stats()
         return 0
-    if args.update or args.force_update:
-        ok, msg = install_update(force=args.force_update)
-        print(msg)
-        return 0 if ok or "up to date" in msg else 1
     if aiohttp is None or websockets is None:
         print("Missing packages. Run:  python -m pip install -r requirements.txt")
         return 1
-
+    load_settings()
     app = App(snapshots=args.snapshots)
     try:
         if IS_WIN and sys.version_info >= (3, 12):
             with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as r:
                 r.run(app.run())
         else:
-            if IS_WIN:
-                asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
             asyncio.run(app.run())
     except KeyboardInterrupt:
         pass
     print(f"\n{C.RST}Scalp AI stopped. Calls this session: "
           f"{app.caller.signal_count if app.caller else 0}. Log: {LOG_PATH}")
-    if app.restart:
-        print("Restarting with the new version...\n")
-        return subprocess.call([sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
     return 0
 
 
