@@ -21,7 +21,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Scalp AI"
-APP_VERSION = "2.0.0"                    # bump + push to main = new release
+APP_VERSION = "2.1.0"                    # bump + push to main = new release
 UPDATE_REPO_DEFAULT = "hottemper13-design/Scalp-AI"
 UPDATE_CHECK_MINUTES = 30
 
@@ -646,6 +646,7 @@ SPEC = {
         ("STOP_MAX", "Contract stop at most (dollars)", "float", (0.01, 0.5, 0.01, 2)),
         ("HOLD_MIN_SEC", "Max hold, shortest (s)", "int", (5, 300)),
         ("HOLD_MAX_SEC", "Max hold, longest (s)", "int", (5, 300)),
+        ("SPOT_INVAL_EXIT", "Exit when BTC snaps back past the breakout level (off = warning only)", "bool", None),
         ("FEE_PER_CONTRACT", "Extra cost per contract in stats (dollars)", "float", (0, 0.2, 0.005, 3)),
     ],
     "Alerts": [
@@ -978,7 +979,7 @@ class MainWindow(QMainWindow):
         self.box_entry = StatBox("Buy at or below")
         self.box_tp = StatBox("Take-profit (limit sell)")
         self.box_stop = StatBox("Contract stop")
-        self.box_inval = StatBox("BTC invalidation")
+        self.box_inval = StatBox("BTC warning level")
         self.box_pnl = StatBox("Live bid · P&L")
         for b in (self.box_entry, self.box_tp, self.box_stop, self.box_inval, self.box_pnl):
             kv.addWidget(b)
@@ -1170,7 +1171,8 @@ class MainWindow(QMainWindow):
             self.box_entry.set(fmt(fnum(a.get("max_entry")), "{:.2f}"))
             self.box_tp.set(f"{fnum(a.get('tp')):.2f}  ({cents(fnum(a['tp']) - fnum(a['entry']))})", UP)
             self.box_stop.set(f"{fnum(a.get('stop')):.2f}  ({cents(fnum(a['stop']) - fnum(a['entry']))})", DOWN)
-            self.box_inval.set(f"{'<' if d == 'UP' else '>'} {fnum(a.get('spot_invalidation')):,.0f}", DOWN)
+            self.box_inval.set(f"{'<' if d == 'UP' else '>'} {fnum(a.get('spot_invalidation')):,.0f}",
+                               DOWN if eng.SPOT_INVAL_EXIT else DIM)
             self.box_pnl.set(f"{fmt(a.get('cur_bid'), '{:.2f}')}  ·  {cents(pnl)}",
                              (UP if pnl >= 0 else DOWN) if pnl is not None else None)
         else:

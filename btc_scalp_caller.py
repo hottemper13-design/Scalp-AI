@@ -43,7 +43,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from datetime import datetime, timezone
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # =============================================================================
 # CONFIGURATION
@@ -91,10 +91,15 @@ REST_POLL_SLOW_SEC = 6.0        # ...and outside it (Polymarket rate-limits hard
 
 # --- Exit plan -------------------------------------------------------------
 MAX_SLIPPAGE = 0.02
-TP_MIN, TP_MAX, TP_GAP_FRACTION = 0.08, 0.15, 0.70
-STOP_MIN, STOP_MAX = 0.07, 0.10
-HOLD_MIN_SEC, HOLD_MAX_SEC = 25, 45
+# v2.1 exits, chosen from the first night's 154 calls (82% -> 86% wins,
+# +5.1c -> +8.6c per contract): fixed 18c target, 12c safety stop, 30 s timer,
+# and the BTC snap-back level is a warning only (it cut winners short).
+TP_MIN, TP_MAX, TP_GAP_FRACTION = 0.18, 0.18, 0.70
+STOP_MIN, STOP_MAX = 0.12, 0.12
+HOLD_MIN_SEC, HOLD_MAX_SEC = 30, 30
 SPOT_INVALIDATION_ATR = 0.10    # buffer beyond the breakout level
+SPOT_INVAL_EXIT = False         # True = exit when BTC snaps back past that level
+SETTINGS_REV = 2                # bump to push new defaults over old settings.json
 
 # --- Model -----------------------------------------------------------------
 SETTLE_AVG_SEC = 60             # BRTI averaging window at settlement
@@ -147,7 +152,7 @@ SETTING_KEYS = [
     "TAU5_MAX", "TAU5_MIN", "TAU15_MAX", "TAU15_MIN", "CHOP_MAX_CROSSES", "PIN_ATR_MULT",
     "TAKER_RATIO_MIN", "MIN_FLOW_BTC", "MIN_LIVE_FEEDS", "MAX_FEED_DIVERGENCE", "MAX_BOOK_AGE_SEC",
     "MAX_SLIPPAGE", "TP_MIN", "TP_MAX", "TP_GAP_FRACTION", "STOP_MIN", "STOP_MAX",
-    "HOLD_MIN_SEC", "HOLD_MAX_SEC", "VOL_INFLATE", "TAKER_FEE_COEF", "FEE_PER_CONTRACT",
+    "HOLD_MIN_SEC", "HOLD_MAX_SEC", "SPOT_INVAL_EXIT", "VOL_INFLATE", "TAKER_FEE_COEF", "FEE_PER_CONTRACT",
     "REST_POLL_FAST_SEC", "REST_POLL_SLOW_SEC",
 ]
 
@@ -180,9 +185,18 @@ def load_settings() -> None:
         d = {}
     g = globals()
     changed = False
+    if int(d.get("SETTINGS_REV", 1) or 1) < SETTINGS_REV:
+        # new exit defaults replace the old ones once
+        for k in ("TP_MIN", "TP_MAX", "STOP_MIN", "STOP_MAX", "HOLD_MIN_SEC", "HOLD_MAX_SEC", "SPOT_INVAL_EXIT"):
+            d.pop(k, None)
+        d["SETTINGS_REV"] = SETTINGS_REV
+        changed = True
     for k in SETTING_KEYS:
         if k in d:
             try:
+                if isinstance(g[k], bool):
+                    g[k] = d[k] if isinstance(d[k], bool) else str(d[k]).strip().lower() in ("1", "true", "yes")
+                    continue
                 g[k] = type(g[k])(d[k])
             except (TypeError, ValueError):
                 pass
@@ -1061,6 +1075,7 @@ FIELDS = [
     "spot_invalidation", "max_hold_sec", "entry", "px_10s", "px_20s", "px_30s", "px_45s",
     "mfe", "mae", "tp_hit_sec", "stop_hit_sec", "spot_inval_sec", "plan_exit",
     "plan_exit_sec", "plan_pnl", "settle_up", "settle_source", "settlement_price", "settle_pnl",
+    "book_mode",
 ]
 CHECKPOINTS = (10, 20, 30, 45)
 
@@ -1073,7 +1088,17 @@ class CsvLog:
             try:
                 with open(path, newline="", encoding="utf-8") as f:
                     header = next(csv.reader(f), [])
-                if header != FIELDS:
+                if header != FIELDS and header and FIELDS[:len(header)] == header:
+                    # same columns plus new ones at the end: rewrite in place, keep every row
+                    with open(path, newline="", encoding="utf-8") as f:
+                        old = list(csv.DictReader(f))
+                    tmp = path + ".tmp"
+                    with open(tmp, "w", newline="", encoding="utf-8") as f:
+                        w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+                        w.writeheader()
+                        w.writerows(old)
+                    os.replace(tmp, path)
+                elif header != FIELDS:
                     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                     os.replace(path, path.replace(".csv", f"_old_{stamp}.csv"))
             except Exception as e:
@@ -1122,7 +1147,7 @@ class Tracker:
             return "TARGET HIT - take profit", True
         if self.stop_hit is not None:
             return "STOP HIT - exit now", True
-        if self.inval_hit is not None:
+        if self.inval_hit is not None and SPOT_INVAL_EXIT:
             return "BTC snapped back - exit now", True
         if el >= hold:
             return "TIME UP - exit at market", True
@@ -1173,7 +1198,7 @@ class Tracker:
         prices = [p for el, p in self.path if el <= max(CHECKPOINTS)]
         mfe = (max(prices) - e) if prices else None
         mae = (min(prices) - e) if prices else None
-        events = [(self.tp_hit, "TP"), (self.stop_hit, "STOP"), (self.inval_hit, "SPOT_INVAL")]
+        events = [(self.tp_hit, "TP"), (self.stop_hit, "STOP"), (self.inval_hit if SPOT_INVAL_EXIT else None, "SPOT_INVAL")]
         events = sorted([x for x in events if x[0] is not None and x[0] <= hold])
         if events:
             when, kind = events[0]
@@ -1443,17 +1468,19 @@ class Caller:
             f"  {C.G}{C.BOLD}TARGET{C.RST} limit sell at {C.BOLD}{tp:.2f}{C.RST} (+{tp_dist * 100:.0f}c)"
             f" right after you fill",
             f"  {C.R}{C.BOLD}STOP  {C.RST} contract {C.BOLD}{stop:.2f}{C.RST} (-{stop_dist * 100:.0f}c)"
-            f"  OR BTC index {cmp} {C.BOLD}{inval:,.2f}{C.RST}",
+            + (f"  OR BTC index {cmp} {C.BOLD}{inval:,.2f}{C.RST}" if SPOT_INVAL_EXIT
+             else f"  {C.DIM}(warning only: BTC {cmp} {inval:,.2f}){C.RST}"),
             f"  {C.Y}{C.BOLD}HOLD  {C.RST} max {hold}s -> exit at market by {C.BOLD}{exit_clock}{C.RST}",
             f"  {C.DIM}PTB {mk.ptb:,.2f}  BTC idx {idx_now:,.2f} ({idx_now - mk.ptb:+.2f})  "
             f"vol {sigma:.2f}$/s^0.5  ATR1m {atr:.0f}$  tape {ratio * 100:.0f}% buy / {vol:.2f} BTC{C.RST}",
             f"{col}{'=' * 56}{C.RST}",
         ])
         self.disp.alert(text)
+        bt = f" or BTC {cmp} {inval:,.0f}" if SPOT_INVAL_EXIT else ""
         event(f">>> SCALP {dir_txt} {mk.horizon}m: buy <= {max_entry:.2f} (ask {ask:.2f}), target {tp:.2f}, "
-              f"stop {stop:.2f} or BTC {cmp} {inval:,.0f}, max hold {hold}s | edge +{edge * 100:.0f}c | {label}")
+              f"stop {stop:.2f}{bt}, max hold {hold}s | edge +{edge * 100:.0f}c | {label}")
         notify("call", f"SCALP {dir_txt} {mk.horizon}m  buy <= {max_entry:.2f}",
-               f"Target {tp:.2f} · stop {stop:.2f} or BTC {cmp} {inval:,.0f} · hold {hold}s · "
+               f"Target {tp:.2f} · stop {stop:.2f}{bt} · hold {hold}s · "
                f"edge +{edge * 100:.0f}c")
 
         sig = {
@@ -1468,6 +1495,7 @@ class Caller:
             "yes_ask_qty": mk.yes_ask_qty, "side_ask": ask, "side_depth_usd": depth,
             "fair": fair_side, "edge": edge, "max_entry": max_entry, "tp": tp, "stop": stop,
             "spot_invalidation": inval, "max_hold_sec": hold, "entry": entry,
+            "book_mode": "live" if mk.book_live and self.pm.ws_connected else "polled",
         }
         self.log.write(sig)
         CALLS[sid] = dict(sig)
